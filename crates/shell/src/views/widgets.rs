@@ -98,7 +98,13 @@ pub fn draw(ui: &mut Ui, w: &What) {
         }
         Island::Cpu => {
             let up = if st.stats.uptime > 0 { tr("Up for {}").replace("{}", &span(st.stats.uptime)) } else { String::new() };
-            meter_title(ui, &mut a, tr("Processor"), &up);
+            // 有 CPU 温度时直接展示在弹窗标题右侧，和开机时长并排显示
+            let right = match (st.stats.cpu_celsius, up.is_empty()) {
+                (Some(t), false) => format!("{} · {up}", temperature(st, t)),
+                (Some(t), true) => temperature(st, t),
+                (None, _) => up,
+            };
+            meter_title(ui, &mut a, tr("Processor"), &right);
             lately(ui, &mut a, st.stats.cpu, &st.cpu);
             top(ui, a, By::Cpu);
         }

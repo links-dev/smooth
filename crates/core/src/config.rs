@@ -96,6 +96,10 @@ choice!(
     DiskShows { Free, Activity }
 );
 choice!(
+    /// What the processor island tells.
+    CpuShows { Load, Temperature }
+);
+choice!(
     /// What the island of the graphics card tells.
     GpuShows { Load, Memory, Temperature }
 );
@@ -533,6 +537,8 @@ pub struct Bar {
     pub bits: bool,
     pub desktops: Desks,
     pub scrolling: Scrolling,
+    /// CPU 小岛在任务栏显示占用率还是温度。
+    pub cpu: CpuShows,
     pub gpu: GpuShows,
     /// The name of the graphics card to measure. Empty is the busiest one.
     pub card: String,
@@ -1170,6 +1176,7 @@ impl Default for Bar {
             bits: false,
             desktops: Desks::Dots,
             scrolling: Scrolling::Volume,
+            cpu: CpuShows::Load,
             gpu: GpuShows::Load,
             card: String::new(),
             pins: None,

@@ -153,6 +153,27 @@ pub fn may_end(p: &Process, windows: &str, own: &str) -> bool {
     exe.contains('\\') && !desktop && !name(&exe).eq_ignore_ascii_case(name(own)) && (p.window || !exe.starts_with(&windows))
 }
 
+/// 从 Windows ACPI 热区读数中挑选出最合适的处理器温度（摄氏度）。
+/// `high_precision` 为 true 时原始值单位是 0.1 开尔文，否则是 1 开尔文。
+pub fn thermal_celsius(zones: &[(&str, f64)], high_precision: bool) -> Option<f32> {
+    let to_c = |raw: f64| -> Option<f32> {
+        let c = if high_precision { raw / 10.0 - 273.15 } else { raw - 273.15 } as f32;
+        (c.is_finite() && (1.0..150.0).contains(&c)).then_some(c)
+    };
+    // 优先匹配名称里带 CPU/处理器标识的热区，没有的话取所有有效热区的最高值
+    let mut cpu_max: Option<f32> = None;
+    let mut any_max: Option<f32> = None;
+    for &(name, raw) in zones {
+        let Some(c) = to_c(raw) else { continue };
+        any_max = Some(any_max.map_or(c, |m| m.max(c)));
+        let upper = name.to_ascii_uppercase();
+        if ["CPU", "PROC", "PKG", "TCPU", "CORE"].iter().any(|k| upper.contains(k)) {
+            cpu_max = Some(cpu_max.map_or(c, |m| m.max(c)));
+        }
+    }
+    cpu_max.or(any_max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +261,15 @@ mod tests {
         assert_eq!(entries(&b[..200], BASE), [entry(4, "")]);
         assert_eq!(entries(&b, 7)[1].name, "", "an address from elsewhere is not followed");
         assert_eq!(entries(&[], 0), []);
+    }
+    #[test]
+    fn thermal_zones_prefer_cpu_and_convert_kelvin() {
+        let zones = [(r"\_TZ.THM0", 3100.0), (r"\_TZ.CPUZ", 3251.5), (r"\_TZ.BAD", 0.0)];
+        let c = thermal_celsius(&zones, true).unwrap();
+        assert!((c - 52.0).abs() < 0.05, "{c}");
+        let fallback = [(r"\_TZ.TZ00", 315.0), (r"\_TZ.TZ01", 320.0)];
+        let c = thermal_celsius(&fallback, false).unwrap();
+        assert!((c - 46.85).abs() < 0.05, "{c}");
+        assert_eq!(thermal_celsius(&[(r"\_TZ.BAD", 0.0), (r"\_TZ.HOT", 9999.0)], true), None);
     }
 }

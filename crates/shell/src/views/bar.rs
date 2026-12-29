@@ -6,7 +6,7 @@ use smooth_compose::Align;
 use smooth_core::agents::{Maker, Phase};
 use smooth_core::bluetooth::{rings, DeviceKind};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, AtRest, Bar, Count, DateShows, Desks, Detail, DiskShows, Edge, GpuShows, Island, Marks, Meters, Percentage, Several, Showing, StartButton, Status, Symbol};
+use smooth_core::config::{Ai, AtRest, Bar, Count, CpuShows, DateShows, Desks, Detail, DiskShows, Edge, GpuShows, Island, Marks, Meters, Percentage, Several, Showing, StartButton, Status, Symbol};
 use smooth_core::date::{countdown, minutes, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{comma, pair, plural, span, tr};
@@ -168,12 +168,10 @@ pub fn meters(st: &State) -> [(u32, String); 5] {
 /// Those with a curve. It moves on even then.
 pub fn curves(st: &State) -> u32 {
     use super::topic::*;
-    match st.cfg.bar.meters {
-        _ if st.cfg.bar.edge.upright() => 0,
-        Meters::Full if gpu(st).1 == GpuShows::Load => CPU | GPU,
-        Meters::Full => CPU,
-        _ => 0,
+    if st.cfg.bar.edge.upright() || st.cfg.bar.meters != Meters::Full {
+        return 0;
     }
+    (if cpu(st).1 == CpuShows::Load { CPU } else { 0 }) | (if gpu(st).1 == GpuShows::Load { GPU } else { 0 })
 }
 /// The letter of all drives together.
 const ALL: char = '*';
@@ -182,6 +180,11 @@ fn disk(st: &State) -> Option<Disk> {
     let mut all = st.cfg.bar.drives(&st.stats.disks, |d| d.letter).iter().cloned();
     let one = all.next()?;
     Some(all.fold(one, |a, d| Disk { letter: ALL, free: a.free + d.free, total: a.total + d.total, busy: a.busy.max(d.busy), ..a }))
+}
+/// 处理器温度及任务栏显示模式；主板未上报温度时自动回退到占用率。
+fn cpu(st: &State) -> (Option<f32>, CpuShows) {
+    let t = st.stats.cpu_celsius;
+    (t, if t.is_none() && st.cfg.bar.cpu == CpuShows::Temperature { CpuShows::Load } else { st.cfg.bar.cpu })
 }
 /// The graphics card, and what there is to tell about it. Not every one knows its temperature.
 fn gpu(st: &State) -> (Option<&Gpu>, GpuShows) {
@@ -199,7 +202,10 @@ fn detail(st: &State, i: Island, monitor: isize) -> String {
     let s = &st.stats;
     match i {
         Island::Memory if s.mem_total > 0 => percent(part(s.mem_used, s.mem_total)) + comma() + &bytes(s.mem_used),
-        Island::Cpu => percent(s.cpu),
+        Island::Cpu => match cpu(st) {
+            (Some(t), CpuShows::Temperature) => temperature(st, t),
+            _ => percent(s.cpu),
+        },
         Island::Gpu => match gpu(st) {
             (None, _) => String::new(),
             (Some(g), GpuShows::Load) => percent(g.load),
@@ -758,7 +764,17 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     f.gap(before);
     match i {
         Island::Memory => filled(f, form, g::MEMORY, st.stats.mem_used, st.stats.mem_total),
-        Island::Cpu => busy(f, form, g::CPU, Some(st.stats.cpu), &st.cpu),
+        Island::Cpu => match cpu(st) {
+            (Some(t), CpuShows::Temperature) => {
+                if form != Meters::Number {
+                    f.gap(12.0 - before);
+                    f.add(17.0, |ui, r| sign(ui, g::CPU, r, 15.0, c.dim));
+                    f.step(7.0);
+                }
+                f.sized(&temperature(st, t), &temperature(st, 88.0), 13.0, 600, c.text);
+            }
+            _ => busy(f, form, g::CPU, Some(st.stats.cpu), &st.cpu),
+        },
         Island::Gpu => match gpu(st) {
             (Some(g), GpuShows::Memory) => filled(f, form, CARD, g.used, g.total),
             (Some(Gpu { celsius: Some(t), .. }), GpuShows::Temperature) => {

@@ -787,6 +787,15 @@ fn islands(l: &mut List) {
             let bytes = format!("{}{}", tr("MB"), tr("/s"));
             l.pick(tr("Speeds"), "", picks!(cfg.bar.bits, bar.bits; bytes.as_str() => false, tr("Mbps") => true));
         }
+        if i == Island::Cpu && now.is_some() {
+            l.warn = cfg.bar.cpu == CpuShows::Temperature && st.stats.cpu_celsius.is_none();
+            let sub = if l.warn { tr("This processor does not tell its temperature") } else { "" };
+            l.pick(
+                tr("On the processor island"),
+                sub,
+                picks!(cfg.bar.cpu, bar.cpu; tr("Load") => CpuShows::Load, tr("Temperature") => CpuShows::Temperature),
+            );
+        }
         if i == Island::Gpu && now.is_some() {
             let (cards, card) = (st.cards(), cfg.bar.card.as_str());
             if cards.len() > 1 || !card.is_empty() {

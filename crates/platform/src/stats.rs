@@ -4,7 +4,7 @@ use crate::gpu::Cards;
 pub use crate::gpu::Gpu;
 use crate::util::{process_path, text};
 use smooth_core::flow::{Count, Flow};
-use smooth_core::stats::{entries, Entry, Sample};
+use smooth_core::stats::{entries, thermal_celsius, Entry, Sample};
 pub use smooth_core::stats::{By, Instance, Process};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -15,6 +15,7 @@ use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusNotPresent;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Ioctl::*;
+use windows::Win32::System::Performance::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::IO::DeviceIoControl;
@@ -39,6 +40,8 @@ impl Disk {
 pub struct Stats {
     /// 0–1.
     pub cpu: f32,
+    /// CPU 温度（摄氏度）；主板未上报热区时为 None。
+    pub cpu_celsius: Option<f32>,
     /// Seconds since Windows was started.
     pub uptime: i64,
     pub mem_used: u64,
@@ -63,6 +66,8 @@ pub struct Ask {
     /// The name of a graphics card; empty for the busiest.
     pub card: String,
     pub celsius: bool,
+    /// 是否需要读取 CPU 温度。
+    pub cpu_celsius: bool,
     /// The programs that take the most of something, and which processes have a window.
     pub top: Option<(By, HashSet<u32>)>,
 }
@@ -81,6 +86,8 @@ pub struct Sampler {
     top_at: Option<Instant>,
     cards: Cards,
     utility: Option<Utility>,
+    thermal: Option<Thermal>,
+    thermal_unavailable: bool,
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -117,6 +124,67 @@ impl Utility {
     }
 }
 
+/// 通过 Windows 原生 PDH 性能计数器读取主板 ACPI 热区温度（无需第三方驱动或管理员权限）。
+struct Thermal {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+    high_precision: bool,
+}
+impl Thermal {
+    fn open() -> Option<Thermal> {
+        unsafe {
+            let mut query = PDH_HQUERY::default();
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != ERROR_SUCCESS.0 {
+                return None;
+            }
+            let mut counter = PDH_HCOUNTER::default();
+            // 优先使用高精度热区（单位 0.1K），不支持时回退到标准热区（单位 1K）
+            let high = PdhAddEnglishCounterW(query, w!(r"\Thermal Zone Information(*)\High Precision Temperature"), 0, &mut counter) == ERROR_SUCCESS.0;
+            let ok = high || PdhAddEnglishCounterW(query, w!(r"\Thermal Zone Information(*)\Temperature"), 0, &mut counter) == ERROR_SUCCESS.0;
+            if !ok {
+                let _ = PdhCloseQuery(query);
+                return None;
+            }
+            Some(Thermal { query, counter, high_precision: high })
+        }
+    }
+    fn celsius(&mut self) -> Option<f32> {
+        const PDH_MORE_DATA: u32 = 0x8000_07D2;
+        unsafe {
+            if PdhCollectQueryData(self.query) != ERROR_SUCCESS.0 {
+                return None;
+            }
+            let (mut bytes, mut count) = (0u32, 0u32);
+            if PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None) != PDH_MORE_DATA || bytes == 0 {
+                return None;
+            }
+            let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
+            let ptr = buf.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            if PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, Some(ptr)) != ERROR_SUCCESS.0 {
+                return None;
+            }
+            let items = std::slice::from_raw_parts(ptr, count as usize);
+            let mut zones = Vec::with_capacity(items.len());
+            for item in items {
+                if item.FmtValue.CStatus != 0 {
+                    continue;
+                }
+                let name = if item.szName.is_null() { String::new() } else { item.szName.to_string().unwrap_or_default() };
+                zones.push((name, item.FmtValue.Anonymous.doubleValue));
+            }
+            let refs: Vec<(&str, f64)> = zones.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            thermal_celsius(&refs, self.high_precision)
+        }
+    }
+}
+impl Drop for Thermal {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PdhCloseQuery(self.query);
+        }
+    }
+}
+
 impl Sampler {
     pub fn sample(&mut self, ask: &Ask) -> Stats {
         let (idle, total) = cpu_times();
@@ -148,13 +216,24 @@ impl Sampler {
             self.cards.rest();
             vec![]
         };
+        let cpu_celsius = if ask.cpu_celsius {
+            if self.thermal.is_none() && !self.thermal_unavailable {
+                self.thermal = Thermal::open();
+                self.thermal_unavailable = self.thermal.is_none();
+            }
+            self.thermal.as_mut().and_then(Thermal::celsius)
+        } else {
+            self.thermal = None;
+            None
+        };
         let uptime = unsafe { GetTickCount64() } as i64 / 1000;
-        Stats { cpu, uptime, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up, adapter, gpus }
+        Stats { cpu, cpu_celsius, uptime, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up, adapter, gpus }
     }
     /// Nobody looks any more: let go of what is held open.
     pub fn rest(&mut self) {
         self.cards.rest();
         self.utility = None;
+        self.thermal = None;
         self.clear_top();
     }
 
